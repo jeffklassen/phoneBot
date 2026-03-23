@@ -13,13 +13,28 @@ class Settings(BaseSettings):
     # Anthropic
     anthropic_api_key: str = ""
 
-    # ElevenLabs
+    # Provider selection: "elevenlabs" or "qwen3"
+    tts_provider: str = "elevenlabs"
+    # Provider selection: "deepgram" or "qwen3"
+    stt_provider: str = "deepgram"
+
+    # ElevenLabs (when tts_provider = "elevenlabs")
     elevenlabs_api_key: str = ""
     elevenlabs_voice_id: str = "21m00Tcm4TlvDq8ikWAM"
     elevenlabs_model_id: str = "eleven_turbo_v2"
 
-    # Deepgram
+    # Qwen3-TTS (when tts_provider = "qwen3")
+    qwen3_tts_model: str = "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-8bit"
+    qwen3_tts_voice: str = ""
+    qwen3_tts_ref_audio: str = ""
+    qwen3_tts_speed: float = 1.0
+
+    # Deepgram (when stt_provider = "deepgram")
     deepgram_api_key: str = ""
+
+    # Qwen3-ASR (when stt_provider = "qwen3")
+    qwen3_asr_model: str = "mlx-community/Qwen3-ASR-0.6B-8bit"
+    qwen3_asr_chunk_duration_s: float = 2.0
 
     # Server
     server_host: str = "0.0.0.0"

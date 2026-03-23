@@ -6,8 +6,8 @@ from typing import Callable, Awaitable
 
 from core.conversation_engine import ConversationEngine
 from hold_detection.detector import HoldDetector
-from stt.deepgram_client import DeepgramClient
-from tts.elevenlabs_client import TTSStreamer
+from stt import create_stt_provider
+from tts import create_tts_streamer
 
 logger = logging.getLogger(__name__)
 
@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 class AudioPipeline:
     """
     Wires together the real-time audio components:
-    Twilio WS frames → HoldDetector + Deepgram STT → ConversationEngine → ElevenLabs TTS → Twilio WS
+    Twilio WS frames → HoldDetector + STT → ConversationEngine → TTS → Twilio WS
     """
 
     def __init__(
@@ -31,11 +31,11 @@ class AudioPipeline:
         self._send_clear = send_clear_to_twilio
         self._on_action = on_action
         self._stream_sid = stream_sid
-        self._tts = TTSStreamer()
+        self._tts = create_tts_streamer()
         self._paused = False  # Paused during hold
         self._speaking = False  # Currently playing TTS audio
 
-        self._deepgram = DeepgramClient(on_transcript=self._on_transcript)
+        self._stt = create_stt_provider(on_transcript=self._on_transcript)
         self._hold_detector = HoldDetector(
             on_hold_start=self._on_hold_start,
             on_hold_end=self._on_hold_end,
@@ -43,14 +43,14 @@ class AudioPipeline:
 
     async def start(self):
         """Start STT and hold detection background tasks."""
-        asyncio.create_task(self._deepgram.start())
+        asyncio.create_task(self._stt.start())
         asyncio.create_task(self._hold_detector.run())
 
     def receive_audio(self, mulaw_bytes: bytes):
         """Called for every inbound audio chunk from Twilio."""
         self._hold_detector.feed(mulaw_bytes)
         if not self._paused:
-            self._deepgram.send_audio(mulaw_bytes)
+            self._stt.send_audio(mulaw_bytes)
 
     async def _on_transcript(self, transcript: str, is_final: bool):
         if not is_final or self._paused:
@@ -106,5 +106,5 @@ class AudioPipeline:
 
     async def stop(self):
         self._tts.cancel()
-        await self._deepgram.stop()
+        await self._stt.stop()
         await self._hold_detector.stop()
