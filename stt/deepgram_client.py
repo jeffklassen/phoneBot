@@ -6,6 +6,7 @@ from typing import Callable, Awaitable
 import websockets
 
 from config.settings import settings
+from stt.base import BaseSTTProvider
 
 logger = logging.getLogger(__name__)
 
@@ -19,11 +20,11 @@ DEEPGRAM_WS_URL = (
 )
 
 
-class DeepgramClient:
+class DeepgramSTT(BaseSTTProvider):
     """Streams mulaw audio to Deepgram and fires callbacks on transcripts."""
 
     def __init__(self, on_transcript: Callable[[str, bool], Awaitable[None]]):
-        self._on_transcript = on_transcript
+        super().__init__(on_transcript)
         self._ws = None
         self._send_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
         self._running = False
@@ -60,7 +61,6 @@ class DeepgramClient:
                 logger.warning("Deepgram receive error: %s", e)
 
     def send_audio(self, mulaw_bytes: bytes):
-        """Non-blocking enqueue of audio bytes."""
         if self._running:
             self._send_queue.put_nowait(mulaw_bytes)
 

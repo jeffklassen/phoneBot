@@ -3,14 +3,12 @@ import logging
 from dataclasses import dataclass, field
 from typing import Optional
 
-import anthropic
-
-from config.settings import settings
+from llm import create_llm_provider
 from core.task_parser import ParsedTask
 
 logger = logging.getLogger(__name__)
 
-_client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
+_llm = create_llm_provider()
 
 MAX_TURNS = 20  # Keep last N turns to avoid context overflow
 SUMMARIZE_THRESHOLD = 18  # Summarize when this many turns accumulated
@@ -90,13 +88,11 @@ class ConversationEngine:
         if len(self._messages) >= SUMMARIZE_THRESHOLD:
             await self._summarize_history()
 
-        response = _client.messages.create(
-            model="claude-sonnet-4-6",
-            max_tokens=512,
+        raw = _llm.complete(
             system=self._system_prompt,
             messages=self._messages,
+            max_tokens=512,
         )
-        raw = response.content[0].text
         bot_response = BotResponse.parse(raw)
 
         self._messages.append({"role": "assistant", "content": raw})
@@ -110,13 +106,11 @@ class ConversationEngine:
         system_message = f"[SYSTEM: {event}]"
         self._messages.append({"role": "user", "content": system_message})
 
-        response = _client.messages.create(
-            model="claude-sonnet-4-6",
-            max_tokens=256,
+        raw = _llm.complete(
             system=self._system_prompt,
             messages=self._messages,
+            max_tokens=256,
         )
-        raw = response.content[0].text
         bot_response = BotResponse.parse(raw)
         self._messages.append({"role": "assistant", "content": raw})
         return bot_response
@@ -132,12 +126,11 @@ class ConversationEngine:
                 for m in old_messages
             )
         )
-        summary_response = _client.messages.create(
-            model="claude-sonnet-4-6",
-            max_tokens=150,
+        summary = _llm.complete(
+            system="",
             messages=[{"role": "user", "content": summary_prompt}],
+            max_tokens=150,
         )
-        summary = summary_response.content[0].text
         self._messages = [
             {"role": "user", "content": f"[CALL SUMMARY SO FAR: {summary}]"},
             {"role": "assistant", "content": '{"say": "", "internal_note": "Summary acknowledged", "actions": [], "confidence": 0.5}'},
