@@ -1,11 +1,12 @@
 import asyncio
 import logging
-import struct
+import os
 import tempfile
 import wave
 from typing import Callable, Awaitable
 
 from config.settings import settings
+from core.audio_convert import mulaw_to_pcm16
 from stt.base import BaseSTTProvider
 
 logger = logging.getLogger(__name__)
@@ -13,17 +14,6 @@ logger = logging.getLogger(__name__)
 # Lazy-loaded model
 _model = None
 _model_lock = asyncio.Lock()
-
-
-def _mulaw_to_pcm16(mulaw_byte: int) -> int:
-    """Decode a single mulaw byte to a 16-bit PCM sample."""
-    mulaw_byte = ~mulaw_byte & 0xFF
-    sign = mulaw_byte & 0x80
-    exponent = (mulaw_byte >> 4) & 0x07
-    mantissa = mulaw_byte & 0x0F
-    sample = ((mantissa << 3) + 0x84) << exponent
-    sample -= 0x84
-    return -sample if sign else sample
 
 
 async def _get_model():
@@ -77,7 +67,9 @@ class Qwen3ASR(BaseSTTProvider):
                 continue
 
             try:
+                logger.info("STT: transcribing %d bytes of audio", len(chunk))
                 transcript = await self._transcribe_mulaw(chunk)
+                logger.info("STT: transcript = %r", transcript.strip())
                 if transcript.strip():
                     await self._on_transcript(transcript.strip(), True)
             except Exception as e:
@@ -85,12 +77,8 @@ class Qwen3ASR(BaseSTTProvider):
 
     async def _transcribe_mulaw(self, mulaw_bytes: bytes) -> str:
         """Convert mulaw to WAV and transcribe."""
-        # Decode mulaw to PCM16
-        pcm_samples = []
-        for b in mulaw_bytes:
-            pcm_samples.append(_mulaw_to_pcm16(b))
-
-        pcm_bytes = struct.pack(f"<{len(pcm_samples)}h", *pcm_samples)
+        # Fast C-level mulaw→PCM conversion
+        pcm_bytes = mulaw_to_pcm16(mulaw_bytes)
 
         # Write to temp WAV file (mlx-audio expects a file path)
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
@@ -102,12 +90,14 @@ class Qwen3ASR(BaseSTTProvider):
             tmp_path = f.name
 
         model = await _get_model()
-        result = await asyncio.to_thread(
-            model.generate, tmp_path, language="English"
-        )
 
-        # Clean up temp file
-        import os
+        def _transcribe_with_lock():
+            from core.mlx_lock import mlx_gpu_lock
+            with mlx_gpu_lock:
+                return model.generate(tmp_path, language="English")
+
+        result = await asyncio.to_thread(_transcribe_with_lock)
+
         try:
             os.unlink(tmp_path)
         except OSError:
@@ -117,7 +107,8 @@ class Qwen3ASR(BaseSTTProvider):
 
     def send_audio(self, mulaw_bytes: bytes):
         if self._running:
-            # Direct append — called from the event loop but buffer is bytes-only
+            # bytearray.extend is atomic under the GIL; the lock is only
+            # held during read-and-clear in the transcription loop.
             self._audio_buffer.extend(mulaw_bytes)
 
     async def stop(self):

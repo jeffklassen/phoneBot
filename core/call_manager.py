@@ -1,7 +1,9 @@
 import asyncio
 import json
 import logging
+import os
 import time
+from datetime import datetime
 from typing import Optional
 
 from core.conversation_engine import ConversationEngine
@@ -93,8 +95,39 @@ class CallManager:
             hold_duration_s=int(self.hold_duration_total),
             ended_at="CURRENT_TIMESTAMP",
         )
+
+        # Save transcript to timestamped file
+        self._save_transcript_file(transcript, final_status)
+
         call_registry.pop(self.call_sid, None)
         self._done_event.set()
+
+    def _save_transcript_file(self, transcript: str, status: str):
+        """Save the full transcript to a timestamped text file."""
+        transcript_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "transcripts")
+        os.makedirs(transcript_dir, exist_ok=True)
+
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"{ts}_{self.call_sid[:12]}.txt"
+        filepath = os.path.join(transcript_dir, filename)
+
+        header = (
+            f"Call Transcript\n"
+            f"{'=' * 50}\n"
+            f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"Call SID: {self.call_sid}\n"
+            f"Task: {self.task.raw_task}\n"
+            f"Goal: {self.task.goal}\n"
+            f"Status: {status}\n"
+            f"Outcome: {self.outcome or 'N/A'}\n"
+            f"Summary: {self.summary or 'N/A'}\n"
+            f"{'=' * 50}\n\n"
+        )
+
+        with open(filepath, "w") as f:
+            f.write(header + transcript)
+
+        logger.info("Transcript saved to %s", filepath)
 
     async def wait_until_done(self, timeout_s: float = None):
         await asyncio.wait_for(self._done_event.wait(), timeout=timeout_s)

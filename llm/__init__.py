@@ -11,8 +11,11 @@ def create_llm_provider() -> BaseLLMProvider:
     elif provider == "claude-code":
         from llm.claude_code_client import ClaudeCodeLLM
         return ClaudeCodeLLM()
+    elif provider == "ollama":
+        from llm.ollama_client import OllamaLLM
+        return OllamaLLM()
     else:
-        raise ValueError(f"Unknown LLM provider: {provider}. Use 'anthropic' or 'claude-code'.")
+        raise ValueError(f"Unknown LLM provider: {provider}. Use 'anthropic', 'claude-code', or 'ollama'.")
 
 
 __all__ = ["create_llm_provider", "BaseLLMProvider"]

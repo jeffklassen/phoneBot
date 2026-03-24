@@ -56,6 +56,8 @@ async def media_stream(websocket: WebSocket, call_sid: str):
             if event == "start":
                 stream_sid = msg.get("start", {}).get("streamSid")
                 logger.info("Stream started: %s", stream_sid)
+                # Bot speaks first
+                asyncio.create_task(pipeline.send_opening_greeting())
 
             elif event == "media":
                 mulaw_b64 = msg.get("media", {}).get("payload", "")

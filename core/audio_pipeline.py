@@ -1,11 +1,13 @@
 import asyncio
 import base64
-import json
 import logging
+import os
+import wave
+from datetime import datetime
 from typing import Callable, Awaitable
 
+from core.audio_convert import mulaw_to_pcm16
 from core.conversation_engine import ConversationEngine
-from hold_detection.detector import HoldDetector
 from stt import create_stt_provider
 from tts import create_tts_streamer
 
@@ -14,8 +16,12 @@ logger = logging.getLogger(__name__)
 
 class AudioPipeline:
     """
-    Wires together the real-time audio components:
-    Twilio WS frames → HoldDetector + STT → ConversationEngine → TTS → Twilio WS
+    Wires together the real-time audio components as a turn-based conversation:
+
+    1. Bot speaks (TTS) → audio goes to Twilio, inbound audio is ignored
+    2. Bot finishes → start listening (STT buffers inbound audio)
+    3. Human speaks → STT transcribes → ConversationEngine → bot responds
+    4. Barge-in: if human speaks while bot is talking, cancel TTS and listen
     """
 
     def __init__(
@@ -32,79 +38,116 @@ class AudioPipeline:
         self._on_action = on_action
         self._stream_sid = stream_sid
         self._tts = create_tts_streamer()
-        self._paused = False  # Paused during hold
-        self._speaking = False  # Currently playing TTS audio
+        self._speaking = False  # True while bot is outputting TTS audio
+        self._call_sid = stream_sid
+
+        # Audio recording buffers (raw mulaw)
+        self._inbound_audio = bytearray()   # what the human said
+        self._outbound_audio = bytearray()  # what the bot said
 
         self._stt = create_stt_provider(on_transcript=self._on_transcript)
-        self._hold_detector = HoldDetector(
-            on_hold_start=self._on_hold_start,
-            on_hold_end=self._on_hold_end,
-        )
 
     async def start(self):
-        """Start STT and hold detection background tasks."""
+        """Start STT background task."""
         asyncio.create_task(self._stt.start())
-        asyncio.create_task(self._hold_detector.run())
+
+    async def send_opening_greeting(self):
+        """Have the bot speak first when the call connects.
+
+        Suppress STT during the greeting so background noise doesn't
+        trigger a barge-in before the bot has even spoken.
+        """
+        self._speaking = True  # Block STT from receiving audio
+        try:
+            bot_response = await self._engine.inject_system_event(
+                "The call just connected. Introduce yourself and state your purpose. Be brief."
+            )
+            if bot_response and bot_response.say:
+                await self._tts.stream(bot_response.say, self._on_tts_chunk)
+        finally:
+            self._speaking = False
+            if hasattr(self._stt, '_audio_buffer'):
+                self._stt._audio_buffer.clear()
+            logger.info("GREETING DONE — now listening")
 
     def receive_audio(self, mulaw_bytes: bytes):
-        """Called for every inbound audio chunk from Twilio."""
-        self._hold_detector.feed(mulaw_bytes)
-        if not self._paused:
+        """Called for every inbound audio chunk from Twilio.
+
+        Only feed audio to STT when the bot is NOT speaking.
+        This prevents echo and ensures clean turn-taking.
+        """
+        self._inbound_audio.extend(mulaw_bytes)
+        if not self._speaking:
             self._stt.send_audio(mulaw_bytes)
 
     async def _on_transcript(self, transcript: str, is_final: bool):
-        if not is_final or self._paused:
+        """Called when STT produces a transcript."""
+        if not is_final:
             return
-        logger.debug("Transcript: %s", transcript)
+        logger.info("HEARD: %s", transcript)
 
-        # Barge-in: cancel current TTS if playing
+        # Barge-in: if bot is still speaking, cancel and process what we heard
         if self._speaking:
+            logger.info("BARGE-IN: cancelling TTS")
             self._tts.cancel()
             await self._send_clear()
             self._speaking = False
 
+        # Process the human's utterance through the conversation engine
         bot_response = await self._engine.process_utterance(transcript)
+        logger.info("BOT SAYS: %s", bot_response.say)
+        logger.info("BOT ACTIONS: %s", bot_response.actions)
 
+        # Dispatch any actions (task_complete, hang_up, extract_info, etc.)
         for action in bot_response.actions:
             await self._on_action(action)
 
+        # Speak the response
         if bot_response.say:
             await self._speak(bot_response.say)
 
     async def _speak(self, text: str):
+        """Bot's turn: generate TTS and send to Twilio."""
         self._speaking = True
+        # Clear any buffered audio from before we started speaking
+        if hasattr(self._stt, '_audio_buffer'):
+            self._stt._audio_buffer.clear()
         try:
             await self._tts.stream(text, self._on_tts_chunk)
         finally:
             self._speaking = False
+            # Clear buffer again — discard any echo captured during speech
+            if hasattr(self._stt, '_audio_buffer'):
+                self._stt._audio_buffer.clear()
+            logger.info("BOT DONE SPEAKING — now listening")
 
     async def _on_tts_chunk(self, mulaw_bytes: bytes):
+        """Send a chunk of TTS audio to Twilio."""
+        self._outbound_audio.extend(mulaw_bytes)
         encoded = base64.b64encode(mulaw_bytes).decode("utf-8")
         await self._send_audio(encoded)
-
-    async def _on_hold_start(self):
-        logger.info("Hold start — pausing STT")
-        self._paused = True
-        if self._speaking:
-            self._tts.cancel()
-            await self._send_clear()
-            self._speaking = False
-        # Notify conversation engine
-        response = await self._engine.inject_system_event(
-            "You are now on hold. Stay silent and wait for a human to return."
-        )
-        # Don't speak on hold start
-
-    async def _on_hold_end(self, duration_seconds: float):
-        logger.info("Hold end after %.1fs — resuming STT", duration_seconds)
-        self._paused = False
-        response = await self._engine.inject_system_event(
-            f"Hold ended after {duration_seconds:.0f} seconds. A human is back. Resume naturally."
-        )
-        if response and response.say:
-            await self._speak(response.say)
 
     async def stop(self):
         self._tts.cancel()
         await self._stt.stop()
-        await self._hold_detector.stop()
+        self._save_audio()
+
+    def _save_audio(self):
+        """Save inbound and outbound audio as WAV files."""
+        audio_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "transcripts")
+        os.makedirs(audio_dir, exist_ok=True)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        sid_short = self._call_sid[:12]
+
+        for label, mulaw_data in [("inbound", self._inbound_audio), ("outbound", self._outbound_audio)]:
+            if not mulaw_data:
+                continue
+            pcm = mulaw_to_pcm16(bytes(mulaw_data))
+            filepath = os.path.join(audio_dir, f"{ts}_{sid_short}_{label}.wav")
+            with wave.open(filepath, "wb") as wav:
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(8000)
+                wav.writeframes(pcm)
+            duration = len(mulaw_data) / 8000
+            logger.info("Saved %s audio: %s (%.1fs)", label, filepath, duration)

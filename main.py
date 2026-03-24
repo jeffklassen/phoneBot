@@ -18,7 +18,7 @@ from cli.interface import (
     print_phone_list, print_history,
 )
 
-logging.basicConfig(level=logging.WARNING)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s: %(message)s")
 logger = logging.getLogger("phonebot")
 
 app = typer.Typer(help="PhoneBot — AI phone call assistant")
@@ -67,6 +67,16 @@ async def _do_call(task: str):
     if not phone_number:
         console.print("[red]No phone number found. Provide one in the task or add it to the directory.[/red]")
         raise typer.Exit(1)
+
+    # Pre-load TTS/STT models before making the call
+    if settings.tts_provider == "qwen3":
+        console.print("[cyan]Loading TTS model...[/cyan]")
+        from tts.qwen3_tts_client import _get_model as _get_tts_model
+        await _get_tts_model()
+    if settings.stt_provider == "qwen3":
+        console.print("[cyan]Loading STT model...[/cyan]")
+        from stt.qwen3_asr_client import _get_model as _get_stt_model
+        await _get_stt_model()
 
     # Start server
     _start_server_background()

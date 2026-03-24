@@ -29,8 +29,11 @@ class ClaudeCodeLLM(BaseLLMProvider):
         full_prompt += "\n\nRespond with ONLY the JSON object as specified in the system instructions. No other text."
 
         try:
+            cmd = ["claude", "-p", full_prompt, "--max-turns", "1"]
+            if settings.llm_model:
+                cmd.extend(["--model", settings.llm_model])
             result = subprocess.run(
-                ["claude", "-p", full_prompt, "--max-turns", "1"],
+                cmd,
                 capture_output=True,
                 text=True,
                 timeout=30,

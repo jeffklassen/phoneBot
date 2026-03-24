@@ -10,12 +10,15 @@ class Settings(BaseSettings):
     twilio_auth_token: str = ""
     twilio_phone_number: str = ""
 
-    # LLM provider: "anthropic" or "claude-code"
+    # LLM provider: "anthropic", "claude-code", or "ollama"
     llm_provider: str = "anthropic"
     llm_model: str = "claude-sonnet-4-6"
 
     # Anthropic (when llm_provider = "anthropic")
     anthropic_api_key: str = ""
+
+    # Ollama (when llm_provider = "ollama")
+    ollama_base_url: str = "http://localhost:11434"
 
     # Provider selection: "elevenlabs" or "qwen3"
     tts_provider: str = "elevenlabs"

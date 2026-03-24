@@ -1,8 +1,12 @@
+import asyncio
 import json
 import logging
 from dataclasses import dataclass, field
+from datetime import datetime
+from functools import partial
 from typing import Optional
 
+from core.json_utils import extract_json
 from llm import create_llm_provider
 from core.task_parser import ParsedTask
 
@@ -42,11 +46,15 @@ Schema:
   "confidence": <0.0-1.0>
 }}
 
-Guidelines:
+CRITICAL RULES:
+- DO NOT use task_complete or hang_up until you have ACTUALLY received the information you called for.
+- DO NOT hang up after your first message. You MUST wait for the other person to answer your question.
+- A typical call has AT LEAST 3-4 exchanges before completing.
+- Only use task_complete when the other person has clearly given you the answer to your question.
+- Keep your responses to 1-2 short sentences.
+- If the other person greets you, greet back and ask your question.
 - If you reach an IVR menu, navigate it by saying digits or pressing them via dtmf action.
-- If told to hold, stay silent. You will be told when the hold ends.
 - Add any new phone numbers you learn via add_phone_number action.
-- When task is done, include task_complete and hang_up actions.
 - If the call is going nowhere after many attempts, use task_failed."""
 
 
@@ -59,11 +67,7 @@ class BotResponse:
 
     @classmethod
     def parse(cls, raw: str) -> "BotResponse":
-        text = raw.strip()
-        if text.startswith("```"):
-            text = text.split("```")[1]
-            if text.startswith("json"):
-                text = text[4:]
+        text = extract_json(raw)
         data = json.loads(text)
         return cls(
             say=data.get("say", ""),
@@ -83,21 +87,22 @@ class ConversationEngine:
     async def process_utterance(self, transcript: str) -> BotResponse:
         """Process a human utterance and return the bot's response."""
         self._messages.append({"role": "user", "content": transcript})
-        self._transcript_lines.append(f"THEM: {transcript}")
+        self._log_turn("THEM", transcript)
 
         if len(self._messages) >= SUMMARIZE_THRESHOLD:
             await self._summarize_history()
 
-        raw = _llm.complete(
+        raw = await asyncio.to_thread(
+            _llm.complete,
             system=self._system_prompt,
-            messages=self._messages,
+            messages=list(self._messages),  # copy to avoid mutation in thread
             max_tokens=512,
         )
         bot_response = BotResponse.parse(raw)
 
         self._messages.append({"role": "assistant", "content": raw})
         if bot_response.say:
-            self._transcript_lines.append(f"BOT: {bot_response.say}")
+            self._log_turn("BOT", bot_response.say)
 
         return bot_response
 
@@ -105,15 +110,23 @@ class ConversationEngine:
         """Inject a system event (e.g., hold start/end) and get a response if needed."""
         system_message = f"[SYSTEM: {event}]"
         self._messages.append({"role": "user", "content": system_message})
+        self._log_turn("SYSTEM", event)
 
-        raw = _llm.complete(
+        raw = await asyncio.to_thread(
+            _llm.complete,
             system=self._system_prompt,
-            messages=self._messages,
+            messages=list(self._messages),
             max_tokens=256,
         )
         bot_response = BotResponse.parse(raw)
         self._messages.append({"role": "assistant", "content": raw})
+        if bot_response.say:
+            self._log_turn("BOT", bot_response.say)
         return bot_response
+
+    def _log_turn(self, speaker: str, text: str):
+        ts = datetime.now().strftime("%H:%M:%S")
+        self._transcript_lines.append(f"[{ts}] {speaker}: {text}")
 
     async def _summarize_history(self):
         """Summarize old messages to stay within context limits."""
@@ -126,7 +139,8 @@ class ConversationEngine:
                 for m in old_messages
             )
         )
-        summary = _llm.complete(
+        summary = await asyncio.to_thread(
+            _llm.complete,
             system="",
             messages=[{"role": "user", "content": summary_prompt}],
             max_tokens=150,
