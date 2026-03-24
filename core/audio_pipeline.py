@@ -84,6 +84,13 @@ class AudioPipeline:
         """Called when STT produces a transcript."""
         if not is_final:
             return
+
+        # Filter out garbage transcripts (single short words from background noise)
+        words = transcript.split()
+        if len(words) <= 1 and len(transcript) < 5:
+            logger.info("IGNORED (too short): %r", transcript)
+            return
+
         logger.info("HEARD: %s", transcript)
 
         # Barge-in: if bot is still speaking, cancel and process what we heard
@@ -98,13 +105,48 @@ class AudioPipeline:
         logger.info("BOT SAYS: %s", bot_response.say)
         logger.info("BOT ACTIONS: %s", bot_response.actions)
 
-        # Dispatch any actions (task_complete, hang_up, extract_info, etc.)
-        for action in bot_response.actions:
-            await self._on_action(action)
+        action_types = [a.get("type") for a in bot_response.actions]
+
+        # If task_complete but no hang_up, add hang_up
+        if "task_complete" in action_types and "hang_up" not in action_types:
+            bot_response.actions.append({"type": "hang_up"})
+            action_types.append("hang_up")
+            logger.info("AUTO-ADDED hang_up (task_complete without hang_up)")
+
+        # NEVER leave dead air. If the bot has nothing to say, force something.
+        if not bot_response.say:
+            if "task_complete" in action_types or "hang_up" in action_types:
+                bot_response.say = "Thank you so much for your help. Goodbye!"
+                logger.info("FORCED GOODBYE (bot tried to silently complete)")
+            else:
+                # Re-ask the LLM with explicit instruction to speak
+                logger.info("BOT WAS SILENT — forcing a verbal response")
+                followup = await self._engine.inject_system_event(
+                    "You just heard what the other person said but you stayed silent. "
+                    "You MUST say something back. If you have enough information to complete "
+                    "your task, say thank you and goodbye. Otherwise, acknowledge what they "
+                    "said and ask for any missing details."
+                )
+                if followup and followup.say:
+                    bot_response = followup
+                    action_types = [a.get("type") for a in bot_response.actions]
+                else:
+                    bot_response.say = "Got it, thank you."
 
         # Speak the response
         if bot_response.say:
             await self._speak(bot_response.say)
+
+        # If hanging up, wait for Twilio to finish playing the audio.
+        # TTS chunks are sent to the WebSocket but Twilio buffers playback.
+        if "hang_up" in action_types and bot_response.say:
+            play_time = len(bot_response.say) * 0.07  # rough estimate: ~70ms per char
+            logger.info("Waiting %.1fs for Twilio to finish playing before hang up", play_time)
+            await asyncio.sleep(play_time)
+
+        # Dispatch actions after speaking (and after playback finishes)
+        for action in bot_response.actions:
+            await self._on_action(action)
 
     async def _speak(self, text: str):
         """Bot's turn: generate TTS and send to Twilio."""

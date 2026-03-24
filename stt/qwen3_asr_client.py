@@ -5,6 +5,8 @@ import tempfile
 import wave
 from typing import Callable, Awaitable
 
+import webrtcvad
+
 from config.settings import settings
 from core.audio_convert import mulaw_to_pcm16
 from stt.base import BaseSTTProvider
@@ -29,62 +31,108 @@ async def _get_model():
     return _model
 
 
-class Qwen3ASR(BaseSTTProvider):
-    """Local Qwen3-ASR STT provider via mlx-audio.
+# VAD constants for 8kHz mulaw audio
+# webrtcvad needs 16-bit PCM at 8kHz in 10ms, 20ms, or 30ms frames
+FRAME_DURATION_MS = 30
+FRAME_SIZE_MULAW = 8000 * FRAME_DURATION_MS // 1000  # 240 bytes per 30ms frame
+FRAME_SIZE_PCM = FRAME_SIZE_MULAW * 2  # 480 bytes (16-bit)
 
-    Buffers mulaw audio and transcribes in chunks to approximate
-    real-time streaming behavior.
+# How long silence must last after speech to consider the utterance done
+SILENCE_AFTER_SPEECH_MS = 800
+SILENCE_FRAMES_NEEDED = SILENCE_AFTER_SPEECH_MS // FRAME_DURATION_MS  # ~27 frames
+
+# Minimum speech duration to bother transcribing (avoid noise blips)
+MIN_SPEECH_MS = 300
+MIN_SPEECH_FRAMES = MIN_SPEECH_MS // FRAME_DURATION_MS
+
+
+class Qwen3ASR(BaseSTTProvider):
+    """Local Qwen3-ASR STT with VAD-based speech boundary detection.
+
+    Instead of fixed-time chunks, uses webrtcvad to detect when the
+    speaker starts and stops talking, then transcribes complete utterances.
     """
 
     def __init__(self, on_transcript: Callable[[str, bool], Awaitable[None]]):
         super().__init__(on_transcript)
         self._running = False
-        self._audio_buffer = bytearray()
-        self._buffer_lock = asyncio.Lock()
-        # Transcribe every N seconds of audio
-        self._chunk_duration_s = settings.qwen3_asr_chunk_duration_s
-        # 8000 samples/sec * 1 byte/sample (mulaw) = 8000 bytes/sec
-        self._chunk_size_bytes = int(self._chunk_duration_s * 8000)
+
+        # VAD setup — aggressiveness 2 (0=least, 3=most aggressive filtering)
+        self._vad = webrtcvad.Vad(2)
+
+        # State machine: IDLE → SPEAKING → TRAILING_SILENCE → transcribe → IDLE
+        self._state = "IDLE"
+        self._speech_buffer = bytearray()  # mulaw bytes of current utterance
+        self._speech_frame_count = 0
+        self._silence_frame_count = 0
+
+        # Frame accumulator (audio arrives in arbitrary chunk sizes)
+        self._frame_buffer = bytearray()
 
     async def start(self):
         self._running = True
-        # Pre-load the model
         await _get_model()
-        asyncio.create_task(self._transcription_loop())
+        asyncio.create_task(self._vad_loop())
 
-    async def _transcription_loop(self):
-        """Periodically transcribe accumulated audio."""
+    async def _vad_loop(self):
+        """Process accumulated frames through VAD."""
         while self._running:
-            await asyncio.sleep(self._chunk_duration_s)
+            await asyncio.sleep(0.03)  # ~30ms, match frame duration
 
-            async with self._buffer_lock:
-                if len(self._audio_buffer) < self._chunk_size_bytes:
+            # Process all complete frames in the buffer
+            while len(self._frame_buffer) >= FRAME_SIZE_MULAW:
+                mulaw_frame = bytes(self._frame_buffer[:FRAME_SIZE_MULAW])
+                del self._frame_buffer[:FRAME_SIZE_MULAW]
+
+                # Convert to PCM for VAD (webrtcvad needs 16-bit PCM)
+                pcm_frame = mulaw_to_pcm16(mulaw_frame)
+
+                try:
+                    is_speech = self._vad.is_speech(pcm_frame, 8000)
+                except Exception:
                     continue
-                chunk = bytes(self._audio_buffer)
-                self._audio_buffer.clear()
 
-            if not chunk:
-                continue
+                if self._state == "IDLE":
+                    if is_speech:
+                        self._state = "SPEAKING"
+                        self._speech_buffer = bytearray(mulaw_frame)
+                        self._speech_frame_count = 1
+                        self._silence_frame_count = 0
+                        logger.debug("VAD: speech started")
 
-            try:
-                logger.info("STT: transcribing %d bytes of audio", len(chunk))
-                transcript = await self._transcribe_mulaw(chunk)
-                logger.info("STT: transcript = %r", transcript.strip())
-                if transcript.strip():
-                    await self._on_transcript(transcript.strip(), True)
-            except Exception as e:
-                logger.warning("Qwen3-ASR transcription error: %s", e)
+                elif self._state == "SPEAKING":
+                    self._speech_buffer.extend(mulaw_frame)
+                    if is_speech:
+                        self._speech_frame_count += 1
+                        self._silence_frame_count = 0
+                    else:
+                        self._silence_frame_count += 1
+                        if self._silence_frame_count >= SILENCE_FRAMES_NEEDED:
+                            # Speaker stopped — transcribe if enough speech
+                            if self._speech_frame_count >= MIN_SPEECH_FRAMES:
+                                logger.info(
+                                    "VAD: speech ended (%.1fs speech, %.1fs silence)",
+                                    self._speech_frame_count * FRAME_DURATION_MS / 1000,
+                                    self._silence_frame_count * FRAME_DURATION_MS / 1000,
+                                )
+                                await self._transcribe_and_callback(
+                                    bytes(self._speech_buffer)
+                                )
+                            else:
+                                logger.debug("VAD: speech too short, ignoring")
+                            self._state = "IDLE"
+                            self._speech_buffer.clear()
+                            self._speech_frame_count = 0
+                            self._silence_frame_count = 0
 
-    async def _transcribe_mulaw(self, mulaw_bytes: bytes) -> str:
+    async def _transcribe_and_callback(self, mulaw_bytes: bytes):
         """Convert mulaw to WAV and transcribe."""
-        # Fast C-level mulaw→PCM conversion
         pcm_bytes = mulaw_to_pcm16(mulaw_bytes)
 
-        # Write to temp WAV file (mlx-audio expects a file path)
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
             with wave.open(f, "wb") as wav:
                 wav.setnchannels(1)
-                wav.setsampwidth(2)  # 16-bit
+                wav.setsampwidth(2)
                 wav.setframerate(8000)
                 wav.writeframes(pcm_bytes)
             tmp_path = f.name
@@ -96,20 +144,26 @@ class Qwen3ASR(BaseSTTProvider):
             with mlx_gpu_lock:
                 return model.generate(tmp_path, language="English")
 
-        result = await asyncio.to_thread(_transcribe_with_lock)
-
         try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-
-        return result.text
+            result = await asyncio.to_thread(_transcribe_with_lock)
+            transcript = result.text.strip()
+            logger.info("STT: transcript = %r", transcript)
+            if transcript:
+                await self._on_transcript(transcript, True)
+        except Exception as e:
+            logger.warning("Qwen3-ASR transcription error: %s", e)
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
     def send_audio(self, mulaw_bytes: bytes):
         if self._running:
-            # bytearray.extend is atomic under the GIL; the lock is only
-            # held during read-and-clear in the transcription loop.
-            self._audio_buffer.extend(mulaw_bytes)
+            self._frame_buffer.extend(mulaw_bytes)
 
     async def stop(self):
         self._running = False
+        # Transcribe any remaining speech
+        if self._speech_frame_count >= MIN_SPEECH_FRAMES:
+            await self._transcribe_and_callback(bytes(self._speech_buffer))

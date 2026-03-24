@@ -58,7 +58,9 @@ class CallManager:
             twilio_client.hang_up(self.call_sid)
 
         elif action_type == "dtmf":
-            twilio_client.send_dtmf(self.call_sid, action.get("digits", ""))
+            # TODO: DTMF via calls.update() kills the media stream.
+            # Need to implement DTMF over the WebSocket instead.
+            logger.warning("DTMF requested but disabled (digits=%s)", action.get("digits", ""))
 
         elif action_type == "add_phone_number":
             try:
