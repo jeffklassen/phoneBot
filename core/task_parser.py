@@ -3,13 +3,11 @@ import logging
 from dataclasses import dataclass
 from typing import Optional
 
-import anthropic
-
-from config.settings import settings
+from llm import create_llm_provider
 
 logger = logging.getLogger(__name__)
 
-_client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
+_llm = create_llm_provider()
 
 PARSER_PROMPT = """Extract structured task information from the user's phone call request.
 Return ONLY a JSON object with these fields:
@@ -33,13 +31,11 @@ class ParsedTask:
 
 
 def parse_task(task: str) -> ParsedTask:
-    response = _client.messages.create(
-        model="claude-sonnet-4-6",
-        max_tokens=256,
+    raw = _llm.complete(
         system=PARSER_PROMPT,
         messages=[{"role": "user", "content": task}],
+        max_tokens=256,
     )
-    raw = response.content[0].text.strip()
     # Strip markdown code fences if present
     if raw.startswith("```"):
         raw = raw.split("```")[1]

@@ -10,7 +10,11 @@ class Settings(BaseSettings):
     twilio_auth_token: str = ""
     twilio_phone_number: str = ""
 
-    # Anthropic
+    # LLM provider: "anthropic" or "claude-code"
+    llm_provider: str = "anthropic"
+    llm_model: str = "claude-sonnet-4-6"
+
+    # Anthropic (when llm_provider = "anthropic")
     anthropic_api_key: str = ""
 
     # Provider selection: "elevenlabs" or "qwen3"
